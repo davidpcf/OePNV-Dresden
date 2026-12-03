@@ -1,0 +1,56 @@
+name: Fahrten sammeln
+# Ein Lauf sammelt rund 5 Stunden 40 Minuten lang ohne Pause (jede Minute fällige Fahrten, alle 10 Minuten die Tafeln),
+# speichert etwa alle 15 Minuten in den Zweig „data“ und startet am Ende selbst seinen Nachfolger.
+# Der GitHub-Zeitplan ist nur die Rückfallebene, weil er oft verspätet oder gar nicht startet.
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: collect
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main   # Code immer auf dem neuesten Stand, auch bei „Re-run“
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      # Die Daten liegen im Zweig „data“ (Wurzel = Ordner data/). Er wird bei jedem Speichern durch einen einzigen
+      # neuen Commit ersetzt, damit das Repo nicht mit jeder Viertelstunde wächst.
+      - name: Daten holen
+        run: |
+          mkdir -p data
+          if git fetch -q --depth=1 origin data; then git archive FETCH_HEAD | tar -x -C data; fi
+      - name: Sammeln im Dauerlauf
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUNMIN: 14
+        run: |
+          END=$(( $(date +%s) + 5*3600 + 40*60 ))
+          save() {
+            cd data && rm -rf .git && git init -q -b data &&
+            git config user.name "sammeldienst-bot" &&
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com" &&
+            git add -A && git commit -qm "Daten $(date -u +%Y-%m-%dT%H:%MZ)" &&
+            git push -q -f "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
+            r=$?; cd ..; return $r
+          }
+          while [ $(( $(date +%s) + 14*60 )) -lt "$END" ]; do
+            # neuesten Code holen, damit Änderungen nicht erst mit dem nächsten Lauf wirken
+            git fetch -q --depth=1 origin main && git checkout -q FETCH_HEAD -- collector || echo "::warning::Code nicht aktualisiert"
+            node collector/collect.mjs || { echo "::warning::Sammeln fehlgeschlagen"; sleep 60; }
+            save || echo "::warning::Speichern fehlgeschlagen"
+          done
+      - name: Nachfolger starten
+        if: success() || failure()   # nicht nach „Cancel“, damit man die Kette anhalten kann
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/collect.yml/dispatches" -f ref=main
